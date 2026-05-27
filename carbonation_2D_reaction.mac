@@ -1,0 +1,157 @@
+!=========================================================================
+! 混凝土碳化数值模拟 - 扩散+反应耦合模型 (Papadakis 简化)
+!   dC/dt = D*Lap(C) - k*C*[Ca(OH)2]
+!   d[Ca(OH)2]/dt = -k*C*[Ca(OH)2]
+!
+! 实现思路:
+!   - 使用 PLANE55 类比扩散 (TEMP <-> C_CO2)
+!   - 反应消耗作为单元体积热源 BFE,HGEN 出现
+!   - 用 *VFUN/*VOPER 在每个时间步显式更新 [Ca(OH)2] 场
+!     (准动态耦合, 避免编写 USERMAT)
+!=========================================================================
+
+FINISH
+/CLEAR, NOSTART
+/TITLE, Concrete Carbonation 2D Diffusion-Reaction Coupled
+
+!------------------- 1. 参数 ----------------------------------------------
+W       = 0.10
+H       = 0.05
+D_CO2   = 1.5E-8                ! m^2/s
+C_SURF  = 7.0E-4                ! kg/m^3
+CH_INIT = 1.2E2                 ! 初始 Ca(OH)2 浓度 mol/m^3 (~120 mol/m^3)
+K_REACT = 5.0E-5                ! 二阶反应速率 m^3/(mol*s) (经验拟合值)
+M_CO2   = 0.044                 ! kg/mol
+
+T_TOTAL = 10*365*24*3600
+N_STEP  = 200
+
+!------------------- 2. 单元 & 几何 ---------------------------------------
+/PREP7
+ET, 1, PLANE55
+MP, KXX,  1, D_CO2
+MP, DENS, 1, 1.0
+MP, C,    1, 1.0
+
+RECTNG, 0, W, 0, H
+ESIZE, 0.002
+AMESH, ALL
+
+! 初始 CO2 = 0
+TUNIF, 0.0
+IC, ALL, TEMP, 0.0
+
+! 表面 CO2 浓度
+NSEL, S, LOC, Y, H
+D, ALL, TEMP, C_SURF
+NSEL, ALL
+
+! 单元数 + Ca(OH)2 数组 (每个单元一个值)
+*GET, N_ELEM, ELEM, , COUNT
+*DIM, CH_FIELD, ARRAY, N_ELEM
+*VFILL, CH_FIELD(1), RAMP, CH_INIT, 0     ! 全部初始化为 CH_INIT
+
+FINISH
+
+!------------------- 3. 时间步循环 ----------------------------------------
+DT_STEP = T_TOTAL / N_STEP
+*DIM, C_AVG_E, ARRAY, N_ELEM    ! 单元平均 CO2 浓度临时数组
+*DIM, R_RATE,  ARRAY, N_ELEM    ! 反应速率
+*DIM, HGEN_E,  ARRAY, N_ELEM    ! 反应造成的 CO2 消耗 (作为负热源)
+
+TIME_NOW = 0
+
+*DO, ISTEP, 1, N_STEP
+    TIME_NOW = TIME_NOW + DT_STEP
+
+    !--- 3.1 基于上一步的 CO2 与 Ca(OH)2 计算反应速率, 写入热源 ---------
+    /POST1
+    SET, LAST
+    *IF, ISTEP, EQ, 1, THEN
+        ! 第一步还没有结果, CO2 假设为 0, 反应速率为 0
+        *VFILL, HGEN_E(1), RAMP, 0, 0
+    *ELSE
+        ! 提取每个单元的平均 CO2 浓度 (用单元中心节点的 TEMP 近似)
+        *DO, IE, 1, N_ELEM
+            *GET, NCENT, ELEM, IE, NODE, 1
+            *GET, C_AVG_E(IE), NODE, NCENT, TEMP
+            ! 反应速率 R = k * C * [Ca(OH)2]   单位: kg/(m^3*s)
+            R_RATE(IE) = K_REACT * C_AVG_E(IE) * CH_FIELD(IE) * M_CO2
+            HGEN_E(IE) = -R_RATE(IE)         ! 作为负的"热源"消耗 CO2
+        *ENDDO
+    *ENDIF
+    FINISH
+
+    !--- 3.2 把 HGEN 施加到单元 ----------------------------------------
+    /PREP7
+    *DO, IE, 1, N_ELEM
+        BFE, IE, HGEN, 1, HGEN_E(IE)
+    *ENDDO
+    FINISH
+
+    !--- 3.3 求解当前时间步 -------------------------------------------
+    /SOLU
+    *IF, ISTEP, EQ, 1, THEN
+        ANTYPE, TRANS
+        TRNOPT, FULL
+        KBC, 1
+    *ENDIF
+    TIME, TIME_NOW
+    DELTIM, DT_STEP, DT_STEP/10, DT_STEP*2
+    OUTRES, ALL, ALL
+    SOLVE
+    FINISH
+
+    !--- 3.4 显式更新 Ca(OH)2 场 (前向欧拉) ----------------------------
+    *DO, IE, 1, N_ELEM
+        ! d[CH]/dt = -k*C*[CH], 单位 mol/(m^3*s)
+        DCH = -K_REACT * C_AVG_E(IE) * CH_FIELD(IE) * DT_STEP
+        CH_FIELD(IE) = CH_FIELD(IE) + DCH
+        *IF, CH_FIELD(IE), LT, 0, THEN
+            CH_FIELD(IE) = 0
+        *ENDIF
+    *ENDDO
+
+*ENDDO
+
+!------------------- 4. 后处理 -------------------------------------------
+/POST1
+SET, LAST
+
+! 浓度云图
+/SHOW, PNG
+PLNSOL, TEMP
+/SHOW, CLOSE
+
+! 沿中线 x=W/2 取剖面
+PATH, CL, 2, , 100
+PPATH, 1, , W/2, H, 0
+PPATH, 2, , W/2, 0, 0
+PDEF, CO2, TEMP
+PLPATH, CO2
+
+/OUTPUT, carbonation_react_profile, txt
+PRPATH, CO2
+/OUTPUT
+
+! 估算碳化深度 (Ca(OH)2 < 1% 初值视为完全碳化)
+DEPTH_FULL = 0
+*DO, IE, 1, N_ELEM
+    *IF, CH_FIELD(IE), LT, 0.01*CH_INIT, THEN
+        *GET, YC, ELEM, IE, CENT, Y
+        *IF, (H - YC), GT, DEPTH_FULL, THEN
+            DEPTH_FULL = H - YC
+        *ENDIF
+    *ENDIF
+*ENDDO
+
+*MSG, INFO, DEPTH_FULL*1000
+Fully carbonated depth (Ca(OH)2 depleted) = %G mm
+
+FINISH
+!=========================================================================
+! 注意:
+! 1) K_REACT, CH_INIT 需要根据您的具体配合比/试验数据校准.
+! 2) 如需考虑湿度/温度耦合, 在 D_CO2 上引入 f(RH)*f(T) 修正即可.
+! 3) 完全严格的耦合需要 USERMAT 或 Fluent/CFX, 此脚本是工程实用近似.
+!=========================================================================
