@@ -1,0 +1,127 @@
+!=========================================================================
+! 混凝土碳化数值模拟 - 2D 扩散模型 (基于 Fick 第二定律)
+! 利用 ANSYS APDL 的"热-质扩散类比"
+!   T  -> CO2 浓度 C (kg/m^3)
+!   k  -> 有效扩散系数 D (m^2/s)
+!   rho*cp -> 1.0 (无量纲存储项)
+! 单位制: SI (m, kg, s, K)
+! 适用对象: C30~C50 普通混凝土在大气环境下的碳化
+!=========================================================================
+
+FINISH
+/CLEAR, NOSTART
+/TITLE, Concrete Carbonation 2D Diffusion Simulation
+
+!------------------- 1. 参数定义 ------------------------------------------
+! 几何 (取保护层 + 部分混凝土 = 50 mm 深 x 100 mm 宽 的截面)
+W   = 0.10        ! 宽度 m
+H   = 0.05        ! 深度 m (CO2 从 y=H 表面进入)
+
+! 材料: 普通硅酸盐水泥混凝土
+! 有效 CO2 扩散系数 (与水灰比、湿度强相关)
+! Papadakis 经验式: D = A*(w/c - 0.34)^2 * (1-RH/100)^2.2
+! 这里取典型值 (w/c=0.5, RH=65%)
+D_CO2 = 1.5E-8    ! m^2/s
+
+! 边界与初始条件
+C_SURF = 7.0E-4   ! 大气 CO2 浓度 ~ 0.04% by vol -> ~7e-4 kg/m^3
+C_INIT = 0.0      ! 初始混凝土内部 CO2 浓度
+
+! 时间 (模拟 10 年)
+T_TOTAL = 10*365*24*3600   ! 秒
+N_STEP  = 100              ! 时间步数
+
+!------------------- 2. 单元 & 材料 ---------------------------------------
+/PREP7
+ET, 1, PLANE55          ! 2D 4 节点热传导单元 (类比扩散)
+
+MP, KXX,  1, D_CO2      ! 扩散系数
+MP, DENS, 1, 1.0
+MP, C,    1, 1.0        ! rho*cp = 1, 使方程退化为 dC/dt = D*Lap(C)
+
+!------------------- 3. 几何与网格 ----------------------------------------
+RECTNG, 0, W, 0, H
+
+ESIZE, 0.002            ! 2 mm 单元尺寸 (碳化前沿需要细网格)
+AMESH, ALL
+
+!------------------- 4. 初始条件 ------------------------------------------
+TUNIF, C_INIT
+IC, ALL, TEMP, C_INIT
+
+!------------------- 5. 边界条件 ------------------------------------------
+! 暴露面 y = H : CO2 表面浓度恒定
+NSEL, S, LOC, Y, H
+D, ALL, TEMP, C_SURF
+NSEL, ALL
+
+! 其它面: 绝缘 (零通量, 默认即可)
+
+!------------------- 6. 瞬态求解 ------------------------------------------
+/SOLU
+ANTYPE, TRANS
+TRNOPT, FULL
+KBC, 1                  ! 阶跃加载
+
+DT_STEP = T_TOTAL / N_STEP
+TIME_NOW = 0
+*DO, I, 1, N_STEP
+    TIME_NOW = TIME_NOW + DT_STEP
+    TIME, TIME_NOW
+    DELTIM, DT_STEP, DT_STEP/10, DT_STEP*2
+    OUTRES, ALL, ALL
+    SOLVE
+*ENDDO
+FINISH
+
+!------------------- 7. 后处理: 提取碳化深度 ------------------------------
+/POST1
+SET, LAST
+
+! 沿截面中线 x=W/2 抽取浓度分布, 计算碳化深度
+! 碳化前沿定义: C(x_c) = 0.5 * C_SURF
+PATH, CENTERLINE, 2, , 100
+PPATH, 1, , W/2, H, 0
+PPATH, 2, , W/2, 0, 0
+PDEF, CO2, TEMP
+PLPATH, CO2
+
+! 输出深度-浓度数据到文件
+/OUTPUT, carbonation_profile, txt
+PRPATH, CO2
+/OUTPUT
+
+! 碳化深度云图
+/SHOW, PNG
+PLNSOL, TEMP             ! 浓度场
+/SHOW, CLOSE
+
+! 估算碳化深度 (假设线性插值, 中心线第一个 < 0.5*C_SURF 的节点)
+*GET, NMAX_NODE, NODE, , COUNT
+DEPTH_C = 0
+*DO, I, 1, NMAX_NODE
+    *GET, X_I, NODE, I, LOC, X
+    *GET, Y_I, NODE, I, LOC, Y
+    *IF, ABS(X_I - W/2), LT, 0.001, THEN
+        *GET, C_I, NODE, I, TEMP
+        *IF, C_I, GT, 0.5*C_SURF, THEN
+            *IF, (H - Y_I), GT, DEPTH_C, THEN
+                DEPTH_C = H - Y_I
+            *ENDIF
+        *ENDIF
+    *ENDIF
+*ENDDO
+
+*MSG, INFO, DEPTH_C*1000
+Estimated carbonation depth after simulation = %G mm
+
+FINISH
+!=========================================================================
+! 运行方法:
+!   1. 在 ANSYS APDL 启动后, 菜单 File -> Read Input from -> 选择本文件
+!   2. 或命令行: ansys232 -b -i carbonation_2D_diffusion.mac -o out.txt
+! 输出:
+!   - carbonation_profile.txt : 沿深度方向的 CO2 浓度
+!   - jobname.png             : 浓度云图
+!   - 屏幕打印估算的碳化深度
+!=========================================================================

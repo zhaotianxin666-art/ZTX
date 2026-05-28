@@ -1,0 +1,229 @@
+!=========================================================================
+! 混凝土碳化数值模拟 - 3D 立方体 (100 x 100 x 100 mm)
+!   Y=0 底面为迎碳面 (CO2 入口)
+!   X/Z 方向各 1 个单元 (利用对称/均匀性,3D 几何但准 1D 计算)
+!   扩散 + 反应耦合 (Papadakis 简化 + 算子分裂)
+! 单位制: SI (m, kg, s)
+!=========================================================================
+
+FINISH
+/CLEAR, NOSTART
+/TITLE, Concrete Carbonation 3D Cube 100mm - Bottom Face Exposed
+
+!------------------- 1. 用户参数 ------------------------------------------
+! 几何
+LX = 0.10                  ! X 边长 m
+LY = 0.10                  ! Y 边长 m  (碳化方向)
+LZ = 0.10                  ! Z 边长 m
+
+! 网格
+NX = 1                     ! X 方向单元数 (利用均匀性,只放 1 个)
+NY = 100                   ! Y 方向单元数 (1 mm 一个,前沿要细)
+NZ = 1                     ! Z 方向单元数
+
+! 材料 - CO2 扩散
+D_CO2  = 1.5E-8            ! 有效扩散系数 m^2/s
+
+! 材料 - 反应
+CH_INIT = 1.2E2            ! 初始 Ca(OH)2 浓度 mol/m^3
+K_REACT = 5.0E-5           ! 二阶反应速率 m^3/(mol*s)
+M_CO2   = 0.044            ! CO2 摩尔质量 kg/mol
+
+! 边界 / 初始
+C_SURF = 7.0E-4            ! 大气 CO2 表面浓度 kg/m^3
+C_INIT = 0.0               ! 初始混凝土内 CO2
+
+! 时间
+T_TOTAL = 10*365*24*3600   ! 模拟时长 (10 年, 秒)
+N_STEP  = 200              ! 时间步数
+
+!------------------- 2. 单元 & 材料 ---------------------------------------
+/PREP7
+ET, 1, SOLID70             ! 8 节点六面体热传导单元 (类比 CO2 扩散)
+
+! 热-质扩散类比:
+!   TEMP  -> CO2 浓度
+!   KXX   -> 扩散系数 D
+!   DENS*C-> 1.0  (使方程退化为 dC/dt = D*Lap(C) + Q_react )
+MP, KXX,  1, D_CO2
+MP, DENS, 1, 1.0
+MP, C,    1, 1.0
+
+!------------------- 3. 几何 ---------------------------------------------
+BLOCK, 0, LX, 0, LY, 0, LZ
+
+!------------------- 4. 网格控制 (按方向分别设单元数) ---------------------
+! 利用一个事实: 一条沿某方向的线,其中点坐标在该方向 = L/2
+! 而其他两个方向 = 0 或 L. 因此用中点筛选可精确定位 12 条线的方向归类.
+
+TOL = 1.0E-6
+
+! X 方向的 4 条线 (中点 X = LX/2)
+LSEL, S, LOC, X, LX/2 - TOL, LX/2 + TOL
+LESIZE, ALL, , , NX
+LSEL, ALL
+
+! Y 方向的 4 条线 (中点 Y = LY/2) - 主求解方向,加密
+LSEL, S, LOC, Y, LY/2 - TOL, LY/2 + TOL
+LESIZE, ALL, , , NY
+LSEL, ALL
+
+! Z 方向的 4 条线 (中点 Z = LZ/2)
+LSEL, S, LOC, Z, LZ/2 - TOL, LZ/2 + TOL
+LESIZE, ALL, , , NZ
+LSEL, ALL
+
+! 映射网格 (六面体规则单元)
+MSHAPE, 0, 3D
+MSHKEY, 1
+VMESH, ALL
+
+!------------------- 5. 初始 & 边界条件 ----------------------------------
+TUNIF, C_INIT
+IC, ALL, TEMP, C_INIT
+
+! 迎碳面 y=0: CO2 浓度恒定 (Dirichlet)
+NSEL, S, LOC, Y, -TOL, TOL
+D, ALL, TEMP, C_SURF
+NSEL, ALL
+
+! 其余 5 个面: 默认零通量 (Neumann = 0,自动满足)
+
+!------------------- 6. 准备 [Ca(OH)2] 单元数组 ---------------------------
+*GET, N_ELEM, ELEM, , COUNT
+*DIM, CH_FIELD, ARRAY, N_ELEM
+*VFILL, CH_FIELD(1), RAMP, CH_INIT, 0   ! 全部初始化
+
+! 临时数组
+*DIM, C_AVG_E, ARRAY, N_ELEM
+*DIM, HGEN_E,  ARRAY, N_ELEM
+FINISH
+
+!------------------- 7. 时间步循环 (算子分裂) -----------------------------
+DT_STEP  = T_TOTAL / N_STEP
+TIME_NOW = 0
+
+*DO, ISTEP, 1, N_STEP
+    TIME_NOW = TIME_NOW + DT_STEP
+
+    !------ Step A: 由上一步 C 与 [CH] 计算反应源 -------------------------
+    *IF, ISTEP, EQ, 1, THEN
+        *VFILL, HGEN_E(1), RAMP, 0, 0
+    *ELSE
+        /POST1
+        SET, LAST
+        *DO, IE, 1, N_ELEM
+            *GET, NCENT, ELEM, IE, NODE, 1
+            *GET, C_AVG_E(IE), NODE, NCENT, TEMP
+            HGEN_E(IE) = -K_REACT * C_AVG_E(IE) * CH_FIELD(IE) * M_CO2
+        *ENDDO
+        FINISH
+    *ENDIF
+
+    !------ Step B: 把反应源施加到单元并求解 ----------------------------
+    /PREP7
+    *DO, IE, 1, N_ELEM
+        BFE, IE, HGEN, 1, HGEN_E(IE)
+    *ENDDO
+    FINISH
+
+    /SOLU
+    *IF, ISTEP, EQ, 1, THEN
+        ANTYPE, TRANS
+        TRNOPT, FULL
+        KBC, 1
+    *ENDIF
+    TIME, TIME_NOW
+    DELTIM, DT_STEP, DT_STEP/10, DT_STEP*2
+    OUTRES, ALL, ALL
+    SOLVE
+    FINISH
+
+    !------ Step C: 显式推进 [Ca(OH)2] (前向欧拉 + 物理钳制) ------------
+    *DO, IE, 1, N_ELEM
+        DCH = -K_REACT * C_AVG_E(IE) * CH_FIELD(IE) * DT_STEP
+        CH_FIELD(IE) = CH_FIELD(IE) + DCH
+        *IF, CH_FIELD(IE), LT, 0, THEN
+            CH_FIELD(IE) = 0
+        *ENDIF
+    *ENDDO
+
+*ENDDO
+
+!------------------- 8. 后处理 -------------------------------------------
+/POST1
+SET, LAST
+
+! 8.1 三维浓度云图
+/SHOW, PNG
+/VIEW, 1, 1, 1, 1
+/ANG, 1
+/REPLOT
+PLNSOL, TEMP
+/SHOW, CLOSE
+
+! 8.2 沿立方体中心轴 (X=LX/2, Z=LZ/2) 提取 CO2 浓度剖面
+PATH, CL, 2, , 200
+PPATH, 1, , LX/2, 0,  LZ/2
+PPATH, 2, , LX/2, LY, LZ/2
+PDEF, CO2, TEMP
+PLPATH, CO2
+
+/OUTPUT, carbonation_3D_profile, txt
+PRPATH, CO2
+/OUTPUT
+
+! 8.3 估算碳化深度
+! 定义 1: CO2 浓度 = 50% C_surf 处 (扩散学定义)
+! 定义 2: [Ca(OH)2] < 1% 初值处 (反应学定义,更接近酚酞试验)
+DEPTH_C  = 0
+DEPTH_CH = 0
+
+! --- 扩散学定义 (沿中心轴查) ---
+*GET, NMAX, NODE, , COUNT
+*DO, IN, 1, NMAX
+    *GET, XN, NODE, IN, LOC, X
+    *GET, ZN, NODE, IN, LOC, Z
+    *IF, ABS(XN-LX/2), LT, LX/2 + TOL, THEN
+        *IF, ABS(ZN-LZ/2), LT, LZ/2 + TOL, THEN
+            *GET, YN, NODE, IN, LOC, Y
+            *GET, CN, NODE, IN, TEMP
+            *IF, CN, GT, 0.5*C_SURF, THEN
+                *IF, YN, GT, DEPTH_C, THEN
+                    DEPTH_C = YN
+                *ENDIF
+            *ENDIF
+        *ENDIF
+    *ENDIF
+*ENDDO
+
+! --- 反应学定义 (扫所有单元) ---
+*DO, IE, 1, N_ELEM
+    *IF, CH_FIELD(IE), LT, 0.01*CH_INIT, THEN
+        *GET, YC, ELEM, IE, CENT, Y
+        *IF, YC, GT, DEPTH_CH, THEN
+            DEPTH_CH = YC
+        *ENDIF
+    *ENDIF
+*ENDDO
+
+*MSG, INFO, DEPTH_C*1000
+Carbonation depth (CO2 = 50%) = %G mm
+
+*MSG, INFO, DEPTH_CH*1000
+Carbonation depth (Ca(OH)2 depleted) = %G mm
+
+FINISH
+!=========================================================================
+! 输出文件:
+!   carbonation_3D_profile.txt : 沿中心轴 Y 方向 CO2 浓度剖面
+!   *.png                      : 3D 浓度云图
+!   屏幕                       : 两种定义下的碳化深度
+!
+! 调参建议:
+!   1) 网格无关性: NY=50/100/200 跑三档,看深度变化 < 2% 即收敛
+!   2) 时间步无关性: N_STEP=100/200/500 跑三档
+!   3) 与 Papadakis 解析解对比:
+!      x_c(t) = sqrt(2*D*C_surf*t / (CH_INIT*M_CO2))
+!      在反应快(K_REACT >> 1e-4) 极限下应渐近吻合
+!=========================================================================
